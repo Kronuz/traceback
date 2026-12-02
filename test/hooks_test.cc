@@ -3,6 +3,7 @@
 #include "traceback.h"
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <csignal>
@@ -230,9 +231,13 @@ static void test_junk_frame_register() {
 #else
 		uc.uc_mcontext.regs[29] = value;
 #endif
+		// The handler can interrupt code between a failed call and its errno check: its own failed
+		// mincore() on the unmapped frame must not show.
+		errno = EDOM;
 		traceback::collect_callstack_sig_handler(SIGUSR2, nullptr, &uc);
+		CHECK(errno == EDOM);
 	}
-	std::printf("junk frame register OK: the handler does not follow it\n");
+	std::printf("junk frame register OK: the handler does not follow it and keeps errno\n");
 }
 #endif
 

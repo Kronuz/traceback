@@ -19,6 +19,9 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   is what the dump printed for it.
 - `dump_callstacks()` leaves out a thread whose slot was freed or handed to another thread while
   it read the slot, instead of printing one owner's name over another's frames.
+- `collect_callstack_sig_handler()` restores `errno` before it returns. Its `mincore()` probe of
+  the interrupted frame could fail and leave `ENOMEM` in a thread that was between a call and
+  its `errno` check.
 
 ## 2026-11-21
 

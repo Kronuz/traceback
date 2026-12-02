@@ -25,6 +25,7 @@
 #include <array>             // for std::array
 #include <atomic>            // for std::atomic, std::atomic_size_t
 #include <cassert>           // for assert
+#include <cerrno>            // for errno
 #include <chrono>            // for std::chrono (snapshot timing)
 #include <cstdint>           // for uintptr_t
 #include <cstdio>            // for std::snprintf, std::fprintf
@@ -692,6 +693,13 @@ frame_is_mapped(const void* p) noexcept
 void
 collect_callstack_sig_handler(int /*signum*/, siginfo_t* /*info*/, void* ptr)
 {
+	// The interrupted code may be between a call and its errno check; mincore() and
+	// backtrace() can set errno, so the handler gives it back unchanged.
+	struct errno_guard {
+		int saved = errno;
+		~errno_guard() { errno = saved; }
+	} keep_errno;
+
 	struct frameinfo {
 		frameinfo* next;
 		void* return_address;
