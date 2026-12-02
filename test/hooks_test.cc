@@ -23,6 +23,87 @@
 #define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "CHECK failed at line %d: %s\n", __LINE__, #cond); std::abort(); } } while (0)
 
 static std::atomic<bool> stop{false};
+
+#if defined(__linux__)
+// DIAGNOSTIC (temporary): on a hang, print the phase and every thread's stack, then fail.
+#include <dirent.h>
+#include <execinfo.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+static std::atomic<const char*> diag_phase{"start"};
+static std::atomic<int> diag_dumps{0};
+static std::atomic<int> diag_k[4];
+static void diag_stack_handler(int) {
+	void* buf[64];
+	int n = ::backtrace(buf, 64);
+	char head[64];
+	int len = std::snprintf(head, sizeof(head), "--- tid %ld:\n", static_cast<long>(syscall(SYS_gettid)));
+	(void)!write(2, head, static_cast<std::size_t>(len));
+	backtrace_symbols_fd(buf, n, 2);
+}
+static void diag_cat(const char* path) {
+	char buf[512];
+	FILE* f = std::fopen(path, "r");
+	if (!f) return;
+	std::size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+	std::fclose(f);
+	buf[n] = 0;
+	std::fprintf(stderr, "%s: %s\n", path, buf);
+}
+static void* diag_watchdog(void*) {
+	sleep(45);
+	std::fprintf(stderr, "WATCHDOG: hung in phase '%s', dumps %d, k %d %d %d %d\n", diag_phase.load(), diag_dumps.load(),
+			diag_k[0].load(), diag_k[1].load(), diag_k[2].load(), diag_k[3].load());
+	pid_t self = getpid();
+	DIR* d = opendir("/proc/self/task");
+	std::vector<long> tids;
+	while (auto* e = d ? readdir(d) : nullptr) {
+		if (e->d_name[0] != '.') tids.push_back(std::atol(e->d_name));
+	}
+	if (d) closedir(d);
+	for (long tid : tids) {
+		char path[128];
+		std::snprintf(path, sizeof(path), "/proc/self/task/%ld/stat", tid); diag_cat(path);
+		std::snprintf(path, sizeof(path), "/proc/self/task/%ld/wchan", tid); diag_cat(path);
+		std::snprintf(path, sizeof(path), "/proc/self/task/%ld/syscall", tid); diag_cat(path);
+	}
+	char pidstr[32];
+	std::snprintf(pidstr, sizeof(pidstr), "%d", static_cast<int>(self));
+	pid_t child = fork();
+	if (child == 0) {
+		execlp("gdb", "gdb", "-batch", "-nx", "-p", pidstr, "-ex", "thread apply all bt", static_cast<char*>(nullptr));
+		execlp("eu-stack", "eu-stack", "-p", pidstr, static_cast<char*>(nullptr));
+		_exit(127);
+	}
+	int status = 0;
+	waitpid(child, &status, 0);
+	std::fprintf(stderr, "WATCHDOG: debugger exit status %d; in-process stacks follow\n", status);
+	struct sigaction sa{};
+	sa.sa_handler = diag_stack_handler;
+	sigaction(SIGPROF, &sa, nullptr);
+	for (long tid : tids) {
+		if (tid != syscall(SYS_gettid)) {
+			syscall(SYS_tgkill, self, tid, SIGPROF);
+			sleep(1);
+		}
+	}
+	std::fprintf(stderr, "WATCHDOG: done\n");
+	_exit(3);
+}
+static void diag_start() {
+	prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0);
+	pthread_t w;
+	pthread_create(&w, nullptr, diag_watchdog, nullptr);
+	pthread_detach(w);
+}
+#define DIAG_PHASE(x) (diag_phase.store(x), std::fprintf(stderr, "phase: %s\n", x))
+#else
+#define DIAG_PHASE(x) ((void)0)
+static void diag_start() {}
+#endif
+
 static std::atomic<bool> ready{false};
 
 static void* worker(void*) {
@@ -106,6 +187,9 @@ static void* churn_worker(void* arg) {
 	auto t = static_cast<int>(reinterpret_cast<std::intptr_t>(arg));
 	for (int k = 0; k < churn_rounds; ++k) {
 		write_churn_name(churn_names[t][k], t, k);
+#if defined(__linux__)
+		diag_k[t].store(k);
+#endif
 		{
 			traceback::thread_registration reg(churn_names[t][k]);
 			std::this_thread::sleep_for(std::chrono::microseconds(50));
@@ -186,6 +270,9 @@ static void test_name_churn() {
 	while (churning.load() > 0 || dumps == 0) {
 		churn_seen += check_dump_names(traceback::dump_callstacks());
 		++dumps;
+#if defined(__linux__)
+		diag_dumps.store(dumps);
+#endif
 	}
 	// Workers stay alive until every dump is done: a dump may still signal a thread it saw registered.
 	stop = true;
@@ -240,13 +327,19 @@ static void test_throw_hooks() {
 #endif
 
 int main() {
+	diag_start();
+	DIAG_PHASE("dumper");
 	test_dumper();
+	DIAG_PHASE("churn");
 	test_name_churn();
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+	DIAG_PHASE("junk");
 	test_junk_frame_register();
 #endif
 #if defined(TRACEBACK_THROW_HOOKS)
+	DIAG_PHASE("throw");
 	test_throw_hooks();
 #endif
+	DIAG_PHASE("done");
 	std::printf("all traceback hook tests passed\n");
 }
