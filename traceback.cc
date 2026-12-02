@@ -412,10 +412,12 @@ std::atomic_size_t pthreads_cnt;
 
 // One registry slot. The signal handler writes callstack/callstack_frames from
 // interrupt context (lock-free atomics); callstacks_snapshot() maintains the
-// baseline snapshot/snapshot_frames; req acknowledges a broadcast round. A zero
-// `pthread` marks a free (never-used or reclaimed) slot.
+// baseline snapshot/snapshot_frames; req acknowledges a broadcast round. A null
+// `name` marks a free slot: a registrant claims it by a CAS on the name, then
+// publishes `pthread` with release, so a reader that acquires a live pthread sees
+// its name. A zero `pthread` marks a slot that is free or not yet published.
 struct ThreadInfo {
-	const char* name;
+	std::atomic<const char*> name;
 	std::atomic<pthread_t> pthread;
 
 	std::atomic_size_t callstack_frames;
@@ -817,12 +819,14 @@ dump_callstacks()
 	std::string ret;
 	for (; idx < pthreads.size() && idx < pthreads_cnt.load(std::memory_order_acquire); ++idx) {
 		auto& thread_info = pthreads[idx];
-		auto pthread = thread_info.pthread.load(std::memory_order_relaxed);
+		auto pthread = thread_info.pthread.load(std::memory_order_acquire);
 		if (pthread) {
-			// A slot just claimed by a reclaiming register_thread() may briefly
-			// have a live pthread before its name is written; fall back so the
-			// format() calls never dereference a null name.
-			const char* name = thread_info.name ? thread_info.name : "?";
+			// The acquire above pairs with the publishing store, so the name is set; a
+			// concurrent deregister_thread() may have cleared it since.
+			const char* name = thread_info.name.load(std::memory_order_acquire);
+			if (!name) {
+				name = "?";
+			}
 			auto errnum = thread_info.errnum.load(std::memory_order_acquire);
 
 			auto snapshot_frames = thread_info.snapshot_frames.load(std::memory_order_acquire);
@@ -958,6 +962,30 @@ callstacks_snapshot()
 }
 
 
+namespace {
+
+// Takes a free slot for `pthread`: the CAS on the null name excludes every other
+// registrant, and the release store of the pthread publishes the name and the
+// zeroed counts with it.
+bool
+claim_slot(ThreadInfo& thread_info, pthread_t pthread, const char* name)
+{
+	const char* expected = nullptr;
+	if (thread_info.name.load(std::memory_order_relaxed) != nullptr ||
+		!thread_info.name.compare_exchange_strong(expected, name,
+				std::memory_order_acq_rel, std::memory_order_relaxed)) {
+		return false;
+	}
+	thread_info.callstack_frames.store(0, std::memory_order_relaxed);
+	thread_info.snapshot_frames.store(0, std::memory_order_relaxed);
+	thread_info.errnum.store(0, std::memory_order_relaxed);
+	thread_info.pthread.store(pthread, std::memory_order_release);
+	return true;
+}
+
+}  // namespace
+
+
 void
 register_thread(pthread_t pthread, const char* name)
 {
@@ -979,42 +1007,27 @@ register_thread(pthread_t pthread, const char* name)
 #endif
 
 	// Prefer reclaiming a freed slot (one whose owner deregistered) before
-	// extending the high-water mark, so thread churn does not leak slots. A
-	// freed slot has a zero pthread; claim it with a CAS so two concurrent
-	// registrations cannot grab the same one, and only the winner fills the
-	// slot. Claiming first (then writing name/counts) means each slot's fields
-	// are written by exactly its owner, never raced between two registrants. The
-	// handler/dumpers only read slots and tolerate a not-yet-named slot, so
-	// flipping a slot from 0 to a live pthread is safe against them.
-	std::size_t high = pthreads_cnt.load(std::memory_order_acquire);
-	for (std::size_t idx = 0; idx < high && idx < pthreads.size(); ++idx) {
-		auto& thread_info = pthreads[idx];
-		if (thread_info.pthread.load(std::memory_order_relaxed) != 0) {
-			continue;
+	// extending the high-water mark, so thread churn does not leak slots. Every
+	// slot, fresh or freed, is taken by claim_slot(), so two registrants never
+	// share one. Registrations past the fixed cap are dropped (Xapiand's behavior).
+	if (!name) {
+		name = "?";
+	}
+	for (;;) {
+		std::size_t high = pthreads_cnt.load(std::memory_order_acquire);
+		for (std::size_t idx = 0; idx < high && idx < pthreads.size(); ++idx) {
+			if (claim_slot(pthreads[idx], pthread, name)) {
+				return;
+			}
 		}
-		pthread_t expected = 0;
-		if (thread_info.pthread.compare_exchange_strong(expected, pthread,
-				std::memory_order_acq_rel, std::memory_order_relaxed)) {
-			thread_info.callstack_frames.store(0, std::memory_order_release);
-			thread_info.snapshot_frames.store(0, std::memory_order_release);
-			thread_info.errnum.store(0, std::memory_order_release);
-			thread_info.name = name;
+		auto idx = pthreads_cnt.fetch_add(1);
+		if (idx >= pthreads.size()) {
 			return;
 		}
-	}
-
-	// No free slot below the high-water mark: extend it. Here we can write
-	// name/counts before publishing the pthread (no other thread can target this
-	// slot yet), so a reader never sees it live without a name. Registrations
-	// past the fixed cap are silently dropped (Xapiand's behavior).
-	auto idx = pthreads_cnt.fetch_add(1);
-	if (idx < pthreads.size()) {
-		auto& thread_info = pthreads[idx];
-		thread_info.name = name;
-		thread_info.callstack_frames.store(0, std::memory_order_release);
-		thread_info.snapshot_frames.store(0, std::memory_order_release);
-		thread_info.errnum.store(0, std::memory_order_release);
-		thread_info.pthread.store(pthread, std::memory_order_release);
+		if (claim_slot(pthreads[idx], pthread, name)) {
+			return;
+		}
+		// A reclaiming registrant took the fresh slot first; scan again.
 	}
 }
 
@@ -1025,8 +1038,8 @@ deregister_thread()
 	// Release the calling thread's slot so it can be reused. We only clear the
 	// slot's atomics, never free memory or shrink pthreads_cnt, so the signal
 	// handler's read side stays async-signal-safe. Clearing the frame counts
-	// first (release) and the pthread last makes the slot look empty to a
-	// concurrent dump before it is offered back to register_thread.
+	// first (release), then the pthread, makes the slot look empty to a
+	// concurrent dump before its name is cleared and it is offered back.
 	auto self = pthread_self();
 	std::size_t high = pthreads_cnt.load(std::memory_order_acquire);
 	for (std::size_t idx = 0; idx < high && idx < pthreads.size(); ++idx) {
@@ -1035,8 +1048,9 @@ deregister_thread()
 			thread_info.callstack_frames.store(0, std::memory_order_release);
 			thread_info.snapshot_frames.store(0, std::memory_order_release);
 			thread_info.errnum.store(0, std::memory_order_release);
-			thread_info.name = nullptr;
 			thread_info.pthread.store(0, std::memory_order_release);
+			// Clearing the name last frees the slot for claim_slot().
+			thread_info.name.store(nullptr, std::memory_order_release);
 			return;
 		}
 	}

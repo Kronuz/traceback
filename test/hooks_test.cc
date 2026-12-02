@@ -3,6 +3,7 @@
 #include "traceback.h"
 
 #include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <csignal>
 #include <cstdio>
@@ -11,7 +12,9 @@
 #include <pthread.h>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <vector>
 #if defined(__linux__)
 #include <ucontext.h>          // for getcontext; the junk-frame test is Linux-only
 #endif
@@ -69,6 +72,130 @@ static void test_dumper() {
 	std::printf("dumper OK: both threads registered, the active one traced\n");
 }
 
+// Threads register under names they write just before registering and deregister in a loop while this
+// thread dumps: a dump that sees a slot sees its name, never a torn or stale one. Each registration uses a
+// fresh buffer that is never rewritten, so only the registry's publication orders it before the dump's read
+// (ThreadSanitizer reports a missing one).
+constexpr int churn_threads = 4;  // one digit in the name
+constexpr int churn_rounds = 4000;
+static char churn_names[churn_threads][churn_rounds][24];
+static std::atomic<int> churning{0};
+
+// Writes "churn-T-K" by hand: instrumented stores ThreadSanitizer records, and no snprintf, whose locale lock
+// a SIGUSR2 handler on macOS can deadlock against under ThreadSanitizer.
+static void write_churn_name(char* out, int t, int k) {
+	const char prefix[] = "churn-";
+	for (char c : std::string_view(prefix)) {
+		*out++ = c;
+	}
+	*out++ = static_cast<char>('0' + t);
+	*out++ = '-';
+	char digits[8];
+	int n = 0;
+	do {
+		digits[n++] = static_cast<char>('0' + k % 10);
+		k /= 10;
+	} while (k);
+	while (n) {
+		*out++ = digits[--n];
+	}
+	*out = '\0';
+}
+
+static void* churn_worker(void* arg) {
+	auto t = static_cast<int>(reinterpret_cast<std::intptr_t>(arg));
+	for (int k = 0; k < churn_rounds; ++k) {
+		write_churn_name(churn_names[t][k], t, k);
+		{
+			traceback::thread_registration reg(churn_names[t][k]);
+			std::this_thread::sleep_for(std::chrono::microseconds(50));
+		}
+		sched_yield();
+	}
+	churning.fetch_sub(1);
+	while (!stop) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	return nullptr;
+}
+
+// Reads the buffer byte by byte in instrumented code, so ThreadSanitizer checks the read against the write.
+static bool same_name(const char* buffer, const std::string& name) {
+	for (std::size_t i = 0; i < name.size(); ++i) {
+		if (buffer[i] != name[i]) {
+			return false;
+		}
+	}
+	return buffer[name.size()] == '\0';
+}
+
+// Whether `name` is "churn-T-K" for a registration made so far, and equals that registration's buffer.
+static bool is_churn_name(const std::string& name) {
+	std::string_view rest(name);
+	if (!rest.starts_with("churn-") || rest.size() < 9) {
+		return false;
+	}
+	rest.remove_prefix(6);
+	int t = rest[0] - '0';
+	if (t < 0 || t >= churn_threads || rest[1] != '-') {
+		return false;
+	}
+	rest.remove_prefix(2);
+	int k = 0;
+	for (char c : rest) {
+		if (c < '0' || c > '9' || k >= churn_rounds) {
+			return false;
+		}
+		k = k * 10 + (c - '0');
+	}
+	return k < churn_rounds && same_name(churn_names[t][k], name);
+}
+
+// Checks every thread name in a dump: "hooks-main", "?" (a slot deregistered while dumped) or a churn
+// name whose buffer it is.
+static int check_dump_names(const std::string& dump) {
+	int churn_seen = 0;
+	for (auto pos = dump.find("<Thread "); pos != std::string::npos; pos = dump.find("<Thread ", pos + 1)) {
+		auto colon = dump.find(": ", pos);
+		CHECK(colon != std::string::npos);
+		auto begin = colon + 2;
+		auto end = dump.find_first_of(" >\x1b", begin);
+		CHECK(end != std::string::npos);
+		std::string name = dump.substr(begin, end - begin);
+		if (name == "hooks-main" || name == "?") {
+			continue;
+		}
+		if (!is_churn_name(name)) {
+			std::fprintf(stderr, "unexpected thread name '%s' in:\n%s", name.c_str(), dump.c_str());
+			std::abort();
+		}
+		++churn_seen;
+	}
+	return churn_seen;
+}
+
+static void test_name_churn() {
+	stop = false;
+	churning = churn_threads;
+	std::vector<pthread_t> threads(churn_threads);
+	for (int t = 0; t < churn_threads; ++t) {
+		CHECK(pthread_create(&threads[t], nullptr, churn_worker, reinterpret_cast<void*>(static_cast<std::intptr_t>(t))) == 0);
+	}
+	int dumps = 0;
+	int churn_seen = 0;
+	while (churning.load() > 0 || dumps == 0) {
+		churn_seen += check_dump_names(traceback::dump_callstacks());
+		++dumps;
+	}
+	// Workers stay alive until every dump is done: a dump may still signal a thread it saw registered.
+	stop = true;
+	for (auto thread : threads) {
+		pthread_join(thread, nullptr);
+	}
+	CHECK(churn_seen > 0);
+	std::printf("name churn OK: %d dumps named %d churning threads, each by its own name\n", dumps, churn_seen);
+}
+
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 // Code built without frame pointers keeps anything in rbp (x29): a thread interrupted there must not be
 // followed through it. The handler runs on a registered thread with a context whose frame register is junk.
@@ -114,6 +241,7 @@ static void test_throw_hooks() {
 
 int main() {
 	test_dumper();
+	test_name_churn();
 #if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
 	test_junk_frame_register();
 #endif

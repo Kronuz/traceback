@@ -6,6 +6,18 @@ entries are dated.
 
 Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://github.com/Kronuz/cpp-libraries/blob/main/docs/UPGRADING-2026-10.md#traceback) lists what changes for callers, how to find affected inputs, the commits not to pin, and the speedup.
 
+## 2026-12-01
+
+### Fixed
+
+- `dump_callstacks()` reads each registered thread's name with acquire ordering against its
+  registration, so a dump that sees a thread sees its name. The name was a plain pointer written
+  after the slot went live on the reuse path and read with no ordering: a data race that could
+  show a stale name on arm64. A registrant now claims a slot by a CAS on its name and publishes
+  the thread with release, which also stops a registrant reusing a freed slot from taking the
+  slot another had just reserved past the high-water mark. A null name registers as `?`, which
+  is what the dump printed for it.
+
 ## 2026-11-21
 
 ### Fixed
