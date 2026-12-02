@@ -771,6 +771,14 @@ collect_callstack_sig_handler(int /*signum*/, siginfo_t* /*info*/, void* ptr)
 }
 
 
+#if defined(TRACEBACK_TEST_SEAMS)
+namespace test {
+// Called between dump_callstacks()'s pthread and name loads of a live slot (test builds only).
+void (*between_loads)(std::size_t idx, pthread_t pthread) = nullptr;
+}  // namespace test
+#endif
+
+
 std::string
 dump_callstacks()
 {
@@ -821,12 +829,14 @@ dump_callstacks()
 		auto& thread_info = pthreads[idx];
 		auto pthread = thread_info.pthread.load(std::memory_order_acquire);
 		if (pthread) {
-			// The acquire above pairs with the publishing store, so the name is set; a
-			// concurrent deregister_thread() may have cleared it since.
-			const char* name = thread_info.name.load(std::memory_order_acquire);
-			if (!name) {
-				name = "?";
+#if defined(TRACEBACK_TEST_SEAMS)
+			if (test::between_loads) {
+				test::between_loads(idx, pthread);
 			}
+#endif
+			// The name's acquire pairs with the claim CAS's release. The pthread acquire
+			// alone misses an owner that deregisters and registers again in between.
+			const char* name = thread_info.name.load(std::memory_order_acquire);
 			auto errnum = thread_info.errnum.load(std::memory_order_acquire);
 
 			auto snapshot_frames = thread_info.snapshot_frames.load(std::memory_order_acquire);
@@ -847,13 +857,17 @@ dump_callstacks()
 			// short to hold that frame cannot be compared, so it prints.
 			bool comparable = callstack_frames > skip_call && snapshot_frames > skip_snap;
 
-			if (!snapshot_frames || !callstack_frames) {
+			// A slot freed or handed to another thread since the pthread load would mix two
+			// owners' fields: skip it. A name the next owner claimed (or a null one) makes
+			// the old owner's zero pthread visible here, so the reload sees the change.
+			bool same_owner = name && thread_info.pthread.load(std::memory_order_relaxed) == pthread;
+			if (same_owner && (!snapshot_frames || !callstack_frames)) {
 				++active;
 				ret.append(strings::format("        " + STEEL_BLUE + "<Thread {}: {}{}{}>\n", idx, name, !snapshot_frames ? " " + DARK_STEEL_BLUE + "(no snapshot)" + STEEL_BLUE : " " + DARK_STEEL_BLUE + "(no callstack)" + STEEL_BLUE, errnum ? " " + RED + "(" + error::name(errnum) + ")" + STEEL_BLUE : ""));
 				if (callstack_frames) {
 					ret.append(strings::format(DEBUG_COL + "{}\n", strings::indent(traceback(name, "", static_cast<int>(idx), callstack, static_cast<int>(skip_call)), ' ', 8, true)));
 				}
-			} else if (!comparable || callstack[1 + skip_call] != snapshot[1 + skip_snap]) {
+			} else if (same_owner && (!comparable || callstack[1 + skip_call] != snapshot[1 + skip_snap])) {
 				++active;
 				ret.append(strings::format("        " + STEEL_BLUE + "<Thread {}: {}{}{}>\n", idx, name, " " + DARK_ORANGE + "(active)" + STEEL_BLUE, errnum ? " " + RED + "(" + error::name(errnum) + ")" + STEEL_BLUE : ""));
 				ret.append(strings::format(DEBUG_COL + "{}\n", strings::indent(traceback(name, "", static_cast<int>(idx), callstack, static_cast<int>(skip_call)), ' ', 8, true)));

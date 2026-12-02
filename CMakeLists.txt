@@ -166,6 +166,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
 	add_executable(traceback_hooks_test test/hooks_test.cc)
 	target_link_libraries(traceback_hooks_test PRIVATE traceback_hooks)
 	add_test(NAME traceback_hooks COMMAND traceback_hooks_test)
+	# Seams that force a slot's reuse mid-dump; never in the library consumers link.
+	target_compile_definitions(traceback_hooks PRIVATE TRACEBACK_TEST_SEAMS=1)
+	add_executable(traceback_reuse_test test/reuse_test.cc)
+	target_link_libraries(traceback_reuse_test PRIVATE traceback_hooks)
+	add_test(NAME traceback_reuse COMMAND traceback_reuse_test)
 
 	# A runnable tour of the library (not a test): build & run ./build/traceback_demo
 	add_executable(traceback_demo examples/demo.cc)

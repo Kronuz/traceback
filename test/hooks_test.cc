@@ -151,8 +151,8 @@ static bool is_churn_name(const std::string& name) {
 	return k < churn_rounds && same_name(churn_names[t][k], name);
 }
 
-// Checks every thread name in a dump: "hooks-main", "?" (a slot deregistered while dumped) or a churn
-// name whose buffer it is.
+// Checks every thread name in a dump: "hooks-main" or a churn name whose buffer it is. A slot that changes
+// owner while dumped is left out, never shown as "?".
 static int check_dump_names(const std::string& dump) {
 	int churn_seen = 0;
 	for (auto pos = dump.find("<Thread "); pos != std::string::npos; pos = dump.find("<Thread ", pos + 1)) {
@@ -162,7 +162,7 @@ static int check_dump_names(const std::string& dump) {
 		auto end = dump.find_first_of(" >\x1b", begin);
 		CHECK(end != std::string::npos);
 		std::string name = dump.substr(begin, end - begin);
-		if (name == "hooks-main" || name == "?") {
+		if (name == "hooks-main") {
 			continue;
 		}
 		if (!is_churn_name(name)) {

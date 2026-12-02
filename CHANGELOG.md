@@ -17,6 +17,8 @@ Upgrading a pin from before 2026-10-30: [the consumer upgrade note](https://gith
   the thread with release, which also stops a registrant reusing a freed slot from taking the
   slot another had just reserved past the high-water mark. A null name registers as `?`, which
   is what the dump printed for it.
+- `dump_callstacks()` leaves out a thread whose slot was freed or handed to another thread while
+  it read the slot, instead of printing one owner's name over another's frames.
 
 ## 2026-11-21
 
