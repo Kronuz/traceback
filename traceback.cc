@@ -688,6 +688,20 @@ frame_is_mapped(const void* p) noexcept
 	return mincore(reinterpret_cast<void*>(first), last - first + page, vec) == 0;
 }
 
+// A return address without its pointer-authentication code: xpaclri strips x30's, and is a no-op on a CPU
+// without pointer authentication.
+[[maybe_unused]] void*
+strip_pac(void* address) noexcept
+{
+#if (defined(__aarch64__) || defined(__arm64__)) && !defined(__APPLE__)
+	void* stripped;
+	asm("mov x30, %1\n\thint #7\n\tmov %0, x30" : "=r"(stripped) : "r"(address) : "x30");
+	return stripped;
+#else
+	return address;
+#endif
+}
+
 }  // namespace
 
 void
@@ -755,12 +769,30 @@ collect_callstack_sig_handler(int /*signum*/, siginfo_t* /*info*/, void* ptr)
 		auto& thread_info = pthreads[idx];
 		if (thread_info.pthread.load(std::memory_order_relaxed) == pthread) {
 			void* buf[MAX_DUMP_FRAMES];
-#if defined(TRACEBACK_HAVE_EXECINFO)
-			std::size_t frames = static_cast<std::size_t>(::backtrace(buf, MAX_DUMP_FRAMES));
-#else
-			std::size_t frames = 0;
-#endif
 			void** callstack = buf;
+#if (defined(__aarch64__) || defined(__arm64__)) && !defined(__APPLE__)
+			// libgcc's unwinder authenticates each signed return address against its CFI: a thread interrupted
+			// where the CFI misses the signing state (ld.so's lazy-binding trampoline) makes it fault, SIGILL
+			// with FEAT_FPAC. Frame records need no CFI, so the handler walks them from the interrupted frame.
+			std::size_t frames = 0;
+			for (const frameinfo* f = return_address ? frame : nullptr; f && frames < MAX_DUMP_FRAMES;) {
+				void* ra = strip_pac(f->return_address);
+				if (!ra) {
+					break;
+				}
+				buf[frames++] = ra;
+				const frameinfo* next = f->next;
+				if (!(f < next) || !frame_is_mapped(next)) {   // records go up the stack
+					break;
+				}
+				f = next;
+			}
+#else
+	#if defined(TRACEBACK_HAVE_EXECINFO)
+			std::size_t frames = static_cast<std::size_t>(::backtrace(buf, MAX_DUMP_FRAMES));
+	#else
+			std::size_t frames = 0;
+	#endif
 			for (std::size_t n = 0; n < frames; ++n) {
 				if (buf[n] == return_address) {
 					callstack = &buf[n];
@@ -768,6 +800,7 @@ collect_callstack_sig_handler(int /*signum*/, siginfo_t* /*info*/, void* ptr)
 					break;
 				}
 			}
+#endif
 			// Pairs with the dump's acquire fence: a dump that reads these frames sees this slot's owner.
 			std::atomic_thread_fence(std::memory_order_release);
 			for (std::size_t n = 0; n < frames; ++n) {
