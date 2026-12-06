@@ -768,6 +768,8 @@ collect_callstack_sig_handler(int /*signum*/, siginfo_t* /*info*/, void* ptr)
 					break;
 				}
 			}
+			// Pairs with the dump's acquire fence: a dump that reads these frames sees this slot's owner.
+			std::atomic_thread_fence(std::memory_order_release);
 			for (std::size_t n = 0; n < frames; ++n) {
 				thread_info.callstack[n].store(callstack[n], std::memory_order_relaxed);
 			}
@@ -867,7 +869,9 @@ dump_callstacks()
 
 			// A slot freed or handed to another thread since the pthread load would mix two
 			// owners' fields: skip it. A name the next owner claimed (or a null one) makes
-			// the old owner's zero pthread visible here, so the reload sees the change.
+			// the old owner's zero pthread visible here, so the reload sees the change. The fence
+			// orders the relaxed frame loads before the reload, as a seqlock reader's check.
+			std::atomic_thread_fence(std::memory_order_acquire);
 			bool same_owner = name && thread_info.pthread.load(std::memory_order_relaxed) == pthread;
 			if (same_owner && (!snapshot_frames || !callstack_frames)) {
 				++active;
@@ -955,7 +959,9 @@ callstacks_snapshot()
 					}
 					if (retry) {
 						for (std::size_t n = 0; n < callstack_frames; ++n) {
-							thread_info.snapshot[n].store(thread_info.callstack[n].load(std::memory_order_acquire), std::memory_order_relaxed);
+							void* frame = thread_info.callstack[n].load(std::memory_order_acquire);
+							std::atomic_thread_fence(std::memory_order_release);  // pairs with the dump's acquire fence
+							thread_info.snapshot[n].store(frame, std::memory_order_relaxed);
 						}
 						thread_info.snapshot_frames.store(callstack_frames, std::memory_order_release);
 					}
